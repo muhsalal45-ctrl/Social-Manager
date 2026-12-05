@@ -166,7 +166,7 @@ def plan_cuts(dur, count, mode, cands, ranges=None):
     """-> [(start, end)]. mode: equal | chapters | auto (fallback) | manual."""
     if mode == "manual" and ranges:
         return [(float(a), min(float(b), dur)) for a, b in ranges if a < dur]
-    count = max(1, int(count))
+    count = max(1, int(count or 1))
     if count == 1:
         return [(0.0, dur)]
     step = dur / count

@@ -383,7 +383,7 @@ class Runner:
             if plan[n][0] >= pr["dur"]:
                 raise Fail(f"Reel {n} starts after the video ends ({pr['dur']:.0f}s).")
         else:
-            pk = f"{of}|{mode}"
+            pk = f"{of or 'ai'}|{mode}"
             if pk not in b["plans"]:
                 if mode == "auto" and self.cfg["ai"].get("reel_planning"):
                     cuts = AI.plan_reels_ai(self.gem, v.get("title", ""), lang_code(v.get("language")), pr["dur"], of, cues, cands)
@@ -720,7 +720,7 @@ class Runner:
                  sum(1 for i in self.days[self.today]["data"]["items"] if i.get("status") == "Planned"))
         if self.args.dry_run:
             for i in due:
-                print(f"DUE  {i.get('time')}  {i['platform']:9} {i['kind']:5} {('part %s/%s' % (i['reel']['part'], i['reel']['of'])) if i.get('reel') else '':10} {i['video']['title']}")
+                print(f"DUE  {i.get('time')}  {i['platform']:9} {i['kind']:5} {('part %s/%s' % (i['reel']['part'], i['reel']['of'] or 'auto')) if i.get('reel') else '':10} {i['video']['title']}")
             return
         budget, cap = float(os.environ.get("TIME_BUDGET_MIN", 150)) * 60, int(os.environ.get("MAX_ITEMS", 10))
         for item in due[:]:

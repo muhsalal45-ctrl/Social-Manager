@@ -77,12 +77,17 @@ Tags and hashtags: include both English and {_lang_name(language)} versions of t
 # --------------------------------------------------------------------------- reel planning ("Let the backend choose")
 def plan_reels_ai(gem, title, language, dur, count, cues, cands):
     """Gemini picks natural breaks. Result is checked and snapped to real pauses; any doubt -> chapter cuts."""
+    ai_decides = not count          # auto mode: the web app leaves the reel count empty, the AI chooses
+    if ai_decides:
+        count = max(2, min(8, round(dur / 60)))   # only an estimate (~60 s per reel) for fallback + sanity checks
     fallback = plan_cuts(dur, count, "chapters", cands)
     if not gem or not cues:
         return [(a, b, "") for a, b in fallback]
     lines = "\n".join(f"[{s:.0f}s] {t}" for s, e, t in cues)[:14000]
-    prompt = f"""Cut this {dur:.0f}-second educational video into about {count} vertical reels (target {dur / count:.0f}s each,
-never shorter than 15s and never longer than 170s). Every reel must be one complete idea: start at the beginning of a
+    how_many = (f"as many vertical reels as the content naturally needs (between 2 and {count * 2}, usually around {count})"
+                if ai_decides else f"about {count} vertical reels (target {dur / count:.0f}s each)")
+    prompt = f"""Cut this {dur:.0f}-second educational video into {how_many},
+never shorter than 15s and never longer than 170s. Every reel must be one complete idea: start at the beginning of a
 sentence and end at the end of a sentence, never in the middle of one. Title: {title}. Language: {_lang_name(language)}.
 Safe cut points (seconds, real pauses in the audio): {cands[:200]}
 Timed transcript:
@@ -107,7 +112,10 @@ Reels must be in order, must not overlap, and must start/end on a safe cut point
             a = out[-1][1]
         if b - a >= 8:
             out.append((a, b, h))
-    ok = out and 0.5 * count <= len(out) <= 2 * count and sum(b - a for a, b, _ in out) > 0.6 * dur
+    if ai_decides:
+        ok = out and 2 <= len(out) <= 2 * count and sum(b - a for a, b, _ in out) > 0.6 * dur
+    else:
+        ok = out and 0.5 * count <= len(out) <= 2 * count and sum(b - a for a, b, _ in out) > 0.6 * dur
     return out if ok else [(a, b, "") for a, b in fallback]
 
 
