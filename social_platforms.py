@@ -57,16 +57,22 @@ def _yt_tags(tags):
 
 
 class YouTube:
-    def __init__(self, client_id, client_secret, refresh_token):
+    def __init__(self, client_id, client_secret, refresh_token, ref="", label=""):
         self.cid, self.secret, self.refresh = client_id, client_secret, refresh_token
+        self.ref, self.label = ref, label          # which channel this is (ids of the web app's channel records)
         self._tok, self._exp = None, 0.0
+
+    def _login_problem(self):
+        who = f"{self.label}: " if self.label else ""
+        return NeedsUser(f"yt-token:{self.ref}" if self.ref else "yt-token", "youtube",
+                         f"{who}YouTube refused the saved login. Connect this channel again in Social > Setup.")
 
     def token(self):
         if not self._tok or time.time() > self._exp:
             try:
                 self._tok, self._exp = refresh_access_token(self.cid, self.secret, self.refresh)
             except TokenRejected as e:
-                raise NeedsUser("yt-token", "youtube", "YouTube refused the saved login. Connect it again in Social > Accounts.") from e
+                raise self._login_problem() from e
         return self._tok
 
     def _h(self, extra=None):
@@ -75,9 +81,11 @@ class YouTube:
     def _raise(self, r):
         low = r.text.lower()
         if r.status_code == 401:
-            raise NeedsUser("yt-token", "youtube", "YouTube refused the saved login. Connect it again in Social > Accounts.")
-        if any(k in low for k in ("uploadlimitexceeded", "quotaexceeded", "dailylimitexceeded", "ratelimitexceeded")):
-            raise Quota(f"YouTube quota: {r.text[:160]}")
+            raise self._login_problem()
+        if "uploadlimitexceeded" in low:
+            raise Quota(f"YouTube upload limit of this channel: {r.text[:160]}", scope="channel")   # only THIS channel is full
+        if any(k in low for k in ("quotaexceeded", "dailylimitexceeded", "ratelimitexceeded")):
+            raise Quota(f"YouTube quota: {r.text[:160]}", scope="key")                             # the Google project: every channel is stopped
         raise RuntimeError(f"YouTube {r.status_code}: {r.text[:300]}")
 
     def upload_video(self, path, title, description, tags, category, privacy, made_for_kids, language, is_short, publish_at=None):
@@ -233,7 +241,7 @@ def _buffer_request(api_key, inp):
         return r
 
 
-def buffer_post(api_key, channel_id, platform, kind, text, video_url, thumb_url=None, due_at=None):
+def buffer_post(api_key, channel_id, platform, kind, text, video_url, thumb_url=None, due_at=None, ref="", label=""):
     """due_at (UTC ISO string, e.g. 2026-10-13T16:30:00.000Z) -> Buffer schedules the post for that time (customScheduled);
     without it the post is published now (shareNow). Returns the Buffer post id. The media url must stay public until Buffer has fetched it.
 
@@ -250,7 +258,9 @@ def buffer_post(api_key, channel_id, platform, kind, text, video_url, thumb_url=
     for inp in tries:
         r = _buffer_request(api_key, inp)
         if r.status_code in (401, 403):
-            raise NeedsUser(f"buffer-{platform}-key", platform, f"Buffer refused the {platform} API key. Paste a new one in Social > Accounts.")
+            who = f"{label} ({platform})" if label else platform
+            raise NeedsUser(f"buffer-{platform}-key:{ref}" if ref else f"buffer-{platform}-key", platform,
+                            f"Buffer refused the API key of {who}. Add the channel again with a new key in Social > Setup.")
         if r.status_code == 429:
             raise Quota("Buffer API rate limit for this API key (resets automatically)", scope="key")
         j = r.json() if r.content else {}
