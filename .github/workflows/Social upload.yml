@@ -52,6 +52,8 @@ jobs:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID || vars.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          FRAME_URL: ${{ secrets.FRAME_URL }}
+          BACKEND_KEY: ${{ secrets.BACKEND_KEY }}
           IGNORE_TIME: ${{ inputs.ignore_time && '1' || '0' }}
           MAX_ITEMS: "10"
           TIME_BUDGET_MIN: "90"
