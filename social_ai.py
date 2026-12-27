@@ -77,17 +77,12 @@ Tags and hashtags: include both English and {_lang_name(language)} versions of t
 # --------------------------------------------------------------------------- reel planning ("Let the backend choose")
 def plan_reels_ai(gem, title, language, dur, count, cues, cands):
     """Gemini picks natural breaks. Result is checked and snapped to real pauses; any doubt -> chapter cuts."""
-    ai_decides = not count          # auto mode: the web app leaves the reel count empty, the AI chooses
-    if ai_decides:
-        count = max(2, min(8, round(dur / 60)))   # only an estimate (~60 s per reel) for fallback + sanity checks
     fallback = plan_cuts(dur, count, "chapters", cands)
     if not gem or not cues:
         return [(a, b, "") for a, b in fallback]
     lines = "\n".join(f"[{s:.0f}s] {t}" for s, e, t in cues)[:14000]
-    how_many = (f"as many vertical reels as the content naturally needs (between 2 and {count * 2}, usually around {count})"
-                if ai_decides else f"about {count} vertical reels (target {dur / count:.0f}s each)")
-    prompt = f"""Cut this {dur:.0f}-second educational video into {how_many},
-never shorter than 15s and never longer than 170s. Every reel must be one complete idea: start at the beginning of a
+    prompt = f"""Cut this {dur:.0f}-second educational video into about {count} vertical reels (target {dur / count:.0f}s each,
+never shorter than 15s and never longer than 170s). Every reel must be one complete idea: start at the beginning of a
 sentence and end at the end of a sentence, never in the middle of one. Title: {title}. Language: {_lang_name(language)}.
 Safe cut points (seconds, real pauses in the audio): {cands[:200]}
 Timed transcript:
@@ -112,11 +107,48 @@ Reels must be in order, must not overlap, and must start/end on a safe cut point
             a = out[-1][1]
         if b - a >= 8:
             out.append((a, b, h))
-    if ai_decides:
-        ok = out and 2 <= len(out) <= 2 * count and sum(b - a for a, b, _ in out) > 0.6 * dur
-    else:
-        ok = out and 0.5 * count <= len(out) <= 2 * count and sum(b - a for a, b, _ in out) > 0.6 * dur
+    ok = out and 0.5 * count <= len(out) <= 2 * count and sum(b - a for a, b, _ in out) > 0.6 * dur
     return out if ok else [(a, b, "") for a, b in fallback]
+
+
+# --------------------------------------------------------------------------- "Backend decides" (how many / which moments)
+def pick_reels(gem, title, language, cues, cands, spans, count=None, most=None):
+    """Gemini chooses the moments inside `spans`. count = exact number wanted, most = upper limit, neither = its choice.
+    -> [(start, end, hook)] or None (the caller then cuts at natural pauses)."""
+    if not gem or not cues:
+        return None
+    how = f"exactly {count}" if count else (f"at most {most} (fewer if the content needs fewer)" if most else "as many as the content deserves")
+    lines = "\n".join(f"[{s:.0f}s] {t}" for s, e, t in cues if any(e > a and s < b for a, b in spans))[:14000]
+    prompt = f"""Choose {how} vertical reels from this educational video. Each reel is one complete idea, 20 to 85 seconds,
+starting and ending at sentence boundaries, not overlapping, in time order. Title: {title}. Language: {_lang_name(language)}.
+Only use these parts of the video (seconds): {[(round(a), round(b)) for a, b in spans]}
+Safe cut points (seconds): {cands[:200]}
+Timed transcript:
+{lines}
+
+Return ONLY JSON: {{"reels": [{{"start": seconds, "end": seconds, "hook": "short line in {_lang_name(language)}"}}]}}"""
+    j = _safe(lambda: gem.json(prompt, 0.3, task="medium"), "reel choosing")
+    try:
+        raw = sorted((float(r["start"]), float(r["end"]), str(r.get("hook") or "")) for r in j["reels"])
+    except Exception:  # noqa: BLE001
+        return None
+    pts = [p for s in spans for p in s] + list(cands)
+
+    def snap(x):
+        n = min(pts, key=lambda p: abs(p - x))
+        return n if abs(n - x) <= 4 else x
+    out = []
+    for a, b, h in raw:
+        a, b = snap(a), snap(b)
+        span = next(((x, y) for x, y in spans if x - 1 <= a < y), None)     # never outside the allowed parts
+        if not span:
+            continue
+        a, b = max(a, span[0], out[-1][1] if out else 0), min(b, span[1])
+        if b - a >= 8:
+            out.append((a, b, h))
+    if count and len(out) != count:
+        return None
+    return (out[:most] if most else out) or None
 
 
 # --------------------------------------------------------------------------- transcription (last resort for subtitles)

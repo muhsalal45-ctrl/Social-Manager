@@ -15,10 +15,6 @@ Rules it follows (all written by the web app, see socialPlan.js / brand.js):
   * only items planned for TODAY (in social_config.json -> timezone) go out; older ones show as "Missed" in the app
   * YouTube / Facebook complete videos get: logo, lower third, intro, outro, end card, thumbnail (+ subtitles on YouTube)
   * every platform's reels are cut ONCE per video and cached in Drive (Social/Cache); the next run picks them up
-  * MANY CHANNELS per platform: every item says which channel it goes to (item.channel.id -> social_config.json -> channels[]).
-    Each channel has its own login (YouTube refresh token / Buffer key + channel id). A video is branded and its reels are cut
-    once and reused by every channel. YouTube's quota is shared by all channels (one Google project); a problem with ONE
-    channel (login, full Buffer queue) never stops the others.
 """
 from __future__ import annotations
 
@@ -31,7 +27,7 @@ import re
 import shutil
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -39,11 +35,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import social_ai as AI
 import social_media as M
+import multiuser
+from run_log import RunLog
 from social_drive import FOLDER, Drive, TokenRejected, col_letter
 from social_platforms import NeedsUser, Quota, YouTube, buffer_post
 from social_thumb import build_thumbnail
 
 log = logging.getLogger("social")
+RUN_LOG = None
 SHEET_MIME = "application/vnd.google-apps.spreadsheet"
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.json$")
 YT_COST = {"upload": 1600, "thumb": 50, "caption": 400, "playlist_item": 50, "playlist_create": 50, "playlist_find": 1}
@@ -53,7 +52,6 @@ DEFAULTS = {
     "timezone": "Asia/Karachi",
     "accounts": {"youtube": {"refresh_token": ""}, "buffer": {"api_key": "", "organization_id": ""}},
     "platforms": {},
-    "channels": [],
     "ai": {"tags": True, "hashtags": True, "hook": False, "reel_planning": True, "transcribe": True},
     "limits": {"youtube_units": 10000, "attempts": 3, "window_start": "10:00", "window_end": "22:00",
                "buffer_mode": "schedule"},   # schedule = hand Buffer today's posts at once with dueAt; "now" = old behaviour
@@ -74,37 +72,16 @@ def lang_code(s):
     return {"urdu": "ur", "english": "en", "arabic": "ar", "hindi": "hi"}.get(s, s[:5] if re.match(r"^[a-z]{2}(-[a-z]{2})?$", s) else "en")
 
 
-BUFFER_PFS = ("facebook", "tiktok", "instagram")
-
-
-def legacy_id(pf):
-    return f"legacy-{pf}"
-
-
-def build_channels(cfg):
-    """{channel id: record} from social_config.json -> channels (written by the web app). An old single-channel config
-    (accounts.youtube, accounts.buffer[.<pf>], platforms.<pf>.channel_id) becomes the channels legacy-youtube, legacy-facebook ...
-    exactly like the web app does it, so item.channel.id matches either way."""
-    out = {c["id"]: c for c in cfg.get("channels") or [] if isinstance(c, dict) and c.get("id") and c.get("platform")}
-    if out:
-        return out
-    acc = cfg.get("accounts") or {}
-    yt, buf = acc.get("youtube") or {}, acc.get("buffer") or {}
-    if yt.get("refresh_token"):
-        out[legacy_id("youtube")] = {"id": legacy_id("youtube"), "platform": "youtube", "label": yt.get("channel_title") or "YouTube",
-                                     "refresh_token": yt["refresh_token"], "channel_id": yt.get("channel_id") or ""}
-    for pf in BUFFER_PFS:
-        pc = (cfg.get("platforms") or {}).get(pf) or {}
-        a = buf.get(pf) if isinstance(buf.get(pf), dict) and buf[pf].get("api_key") else buf
-        if pc.get("channel_id") or (a or {}).get("api_key"):
-            out[legacy_id(pf)] = {"id": legacy_id(pf), "platform": pf, "label": pc.get("channel_name") or pf.capitalize(),
-                                 "api_key": (a or {}).get("api_key") or "", "organization_id": (a or {}).get("organization_id") or "",
-                                 "channel_id": pc.get("channel_id") or ""}
-    return out
-
-
 class Fail(Exception):
     """Permanent problem for this item (no retry)."""
+
+
+class Skip(Exception):
+    """A planned reel slot that is not needed."""
+
+
+def chosen_by_backend(reel):
+    return reel.get("cut") != "manual" and (bool(reel.get("flex")) or reel.get("source") in ("parts", "auto"))
 
 
 class Runner:
@@ -118,7 +95,6 @@ class Runner:
         self.local = {}           # drive file id -> local path (this run only)
         self.sheet_ids, self.project_names = {}, {}
         self.gem = None
-        self.channels, self.yts, self.thumbs = {}, {}, {}   # channel records, one YouTube client per channel, thumbnails made this run
 
     # ------------------------------------------------------------------ workspace
     def locate(self):
@@ -129,9 +105,12 @@ class Runner:
         self.root = root["id"]
         sub = lambda n: (d.find(n, self.root, FOLDER) or {}).get("id")   # noqa: E731
         self.social, self.brand_dir, self.app = sub("Social"), sub("Brand"), sub("Application Config")
+        if not self.social and multiuser.job():
+            log.info("this user has not opened Social yet, nothing to upload")
+            sys.exit(0)
         if not self.social:
             sys.exit("Frame AI/Social does not exist yet. Open the web app > Social once.")
-        self.days_dir = d.find("Days", self.social, FOLDER)["id"]
+        self.days_dir = d.ensure_folder("Days", self.social)
         self.cache_dir = d.ensure_folder("Cache", self.social)
         self.cfg_file, cfg = d.read_json(self.social, "social_config.json")
         self.cfg = merge(DEFAULTS, cfg or {})
@@ -152,42 +131,14 @@ class Runner:
             self.gem = AI.make_gemini(fcfg)
         except Exception as e:  # noqa: BLE001
             log.warning("Gemini unavailable: %s", e)
-        self.channels = build_channels(self.cfg)
-        log.info("channels: %s", ", ".join(f"{c.get('label') or c['id']} ({c['platform']})" for c in self.channels.values()) or "none")
-
-    # ------------------------------------------------------------------ channels
-    @staticmethod
-    def chan_id(item):
-        return (item.get("channel") or {}).get("id") or (item.get("publish") or {}).get("channel_ref") or ""
-
-    def chan(self, item):
-        """The channel record an item goes to, or None when that channel was removed in the web app's Setup.
-        An item planned before channels existed has no channel: it goes to the first channel of its platform."""
-        cid = self.chan_id(item)
-        if cid:
-            return self.channels.get(cid)
-        return next((c for c in self.channels.values() if c.get("platform") == item["platform"]), None)
-
-    def ckey(self, item):
-        ch = self.chan(item)
-        return ch["id"] if ch else (self.chan_id(item) or f"none-{item['platform']}")
-
-    def clabel(self, item):
-        return (self.chan(item) or {}).get("label") or (item.get("channel") or {}).get("label") or item["platform"]
-
-    def yt_for(self, ch):
-        """YouTube client of ONE channel (its own refresh token). The quota is still the Google project's, shared by all channels."""
-        if not ch.get("refresh_token"):
-            raise NeedsUser(f"yt-token:{ch['id']}", "youtube", f"{ch.get('label') or 'A YouTube channel'} is not connected. Connect it in Social > Setup.")
-        if ch["id"] not in self.yts:
-            self.yts[ch["id"]] = YouTube(self.drive.cid, self.drive.secret, ch["refresh_token"], ref=ch["id"], label=ch.get("label") or "")
-        return self.yts[ch["id"]]
-
-    def thumb(self, item):
-        key = json.dumps(item.get("thumbnail"), sort_keys=True, default=str)
-        if key not in self.thumbs:
-            self.thumbs[key] = build_thumbnail(item.get("thumbnail"), self.drive, self.work / "thumb", self.brand.get("identity", {}).get("primary", "#4560e6"))
-        return self.thumbs[key]
+        yt = self.cfg["accounts"].get("youtube") or {}
+        if RUN_LOG:
+            RUN_LOG.hide(*[c.get(k) for c in self.cfg.get("channels") or [] for k in ("refresh_token", "api_key")])
+        self.yt = YouTube(self.drive.cid, self.drive.secret, yt["refresh_token"]) if yt.get("refresh_token") else None
+        self.default_yt = self.yt
+        if RUN_LOG:
+            buf = self.cfg["accounts"].get("buffer") or {}
+            RUN_LOG.hide(yt.get("refresh_token"), buf.get("api_key"), *[x.get("api_key") for x in buf.values() if isinstance(x, dict)])
 
     def save_index(self):
         self.idx_file = self.drive.write_json(self.cache_dir, "media_index.json", self.index, self.idx_file)
@@ -234,18 +185,12 @@ class Runner:
         ws, we = [int(x) for x in lim["window_start"].split(":")], [int(x) for x in lim["window_end"].split(":")]
         a, b = ws[0] * 60 + ws[1], we[0] * 60 + we[1]
         plan = {}
-        # one posting rhythm PER CHANNEL; the channels of one platform are shifted 13 minutes apart so they do not all post in the same minute
-        keys = sorted({self.ckey(i) for i in data["items"]})
-        for ck in keys:
-            mine = sorted([i for i in data["items"] if self.ckey(i) == ck and i["status"] == "Planned"], key=lambda i: i.get("order", 0))
-            if not mine:
-                continue
-            same = [k for k in keys if any(i["platform"] == mine[0]["platform"] and self.ckey(i) == k for i in data["items"])]
-            shift = same.index(ck) * 13
+        for pf in {i["platform"] for i in data["items"]}:
+            mine = sorted([i for i in data["items"] if i["platform"] == pf and i["status"] == "Planned"], key=lambda i: i.get("order", 0))
             for n, it in enumerate(mine):
                 if it.get("time") in (None, "", "auto"):
                     jitter = int(hashlib.md5(it["id"].encode()).hexdigest()[:4], 16) % 21 - 10
-                    m = int(a + (b - a) * (n + 0.5) / len(mine)) + jitter + shift
+                    m = int(a + (b - a) * (n + 0.5) / len(mine)) + jitter
                     m = max(a, min(b, m))
                     plan[it["id"]] = f"{m // 60:02d}:{m % 60:02d}"
         if not plan or self.args.dry_run:
@@ -427,7 +372,10 @@ class Runner:
     @staticmethod
     def reel_key(reel):
         rng = ",".join(f"{x:.1f}" for x in reel["range_sec"]) if reel.get("range_sec") else "-"
-        return f"{reel['of']}|{reel['cut']}|{reel.get('fit', 'blur')}|{int(bool(reel.get('part_label')))}|{rng}|{reel['part']}"
+        key = f"{reel['of']}|{reel['cut']}|{reel.get('fit', 'blur')}|{int(bool(reel.get('part_label')))}|{rng}|{reel['part']}"
+        if chosen_by_backend(reel):
+            key += f"|{reel.get('flex') or ''}:{reel.get('max') if reel.get('flex') == 'max' else ''}:{reel.get('source') or ''}:{reel.get('source_sec') or ''}"
+        return key
 
     def reel_file(self, v, reel):
         """-> (local path, drive file id, info{start,end,hook}). Renders the whole set the first time it is needed."""
@@ -451,14 +399,20 @@ class Runner:
         sil = M.silences(src)
         cands = M.cut_candidates(sil, pr["dur"])
         n, of, mode = reel["part"], reel["of"], reel["cut"]
-        if mode == "manual":
+        if chosen_by_backend(reel):
+            plan = self.smart_plan(v, reel, pr["dur"], cues, cands)
+            if n not in plan:
+                if reel.get("flex"):
+                    raise Skip(f"Only {len(plan)} reels were needed for this video.")
+                raise Fail(f"The chosen parts only give {len(plan)} reels, but reel {n} was planned.")
+        elif mode == "manual":
             if not reel.get("range_sec"):
                 raise Fail("Manual reel without a time range.")
             plan = {n: (reel["range_sec"][0], min(reel["range_sec"][1], pr["dur"]), "")}
             if plan[n][0] >= pr["dur"]:
                 raise Fail(f"Reel {n} starts after the video ends ({pr['dur']:.0f}s).")
         else:
-            pk = f"{of or 'ai'}|{mode}"
+            pk = f"{of}|{mode}"
             if pk not in b["plans"]:
                 if mode == "auto" and self.cfg["ai"].get("reel_planning"):
                     cuts = AI.plan_reels_ai(self.gem, v.get("title", ""), lang_code(v.get("language")), pr["dur"], of, cues, cands)
@@ -487,6 +441,80 @@ class Runner:
             self.save_index()
         hit = b["reels"][key]
         return self.local[hit["file_id"]], hit["file_id"], hit
+
+    def smart_plan(self, v, reel, dur, cues, cands):
+        """{part: (start, end, hook)} when the app left the number of reels or the moments to the backend. Saved in the cache."""
+        flex, source = reel.get("flex") or "", reel.get("source") or "whole"
+        b = self.bucket(v["file_id"])
+        pk = f"smart|{flex}|{source}|{reel.get('source_sec')}|{reel.get('max') if flex == 'max' else reel.get('of')}"
+        if pk not in b["plans"]:
+            spans = [(float(a), min(float(z), dur)) for a, z in (reel.get("source_sec") or []) if float(a) < dur] if source == "parts" else []
+            if source == "parts" and not spans:
+                raise Fail("The chosen parts are outside this video.")
+            spans = spans or [(0.0, dur)]
+            count = None if flex else int(reel.get("of") or 1)
+            most = int(reel["max"]) if flex == "max" and reel.get("max") else None
+            cuts = None
+            if source == "auto" or flex or reel.get("cut") == "auto":
+                cuts = AI.pick_reels(self.gem, v.get("title", ""), lang_code(v.get("language")), cues, cands, spans, count, most)
+            if not cuts:
+                n = count
+                if flex:
+                    n = max(1, int(sum(z - a for a, z in spans) / 60.0 + 0.999))
+                    n = min(n, most) if most else n
+                cuts = [(a, z, "") for a, z in M.plan_spans(spans, n, cands)]
+            b["plans"][pk] = [list(c) for c in cuts]
+        return {i + 1: tuple(c) for i, c in enumerate(b["plans"][pk])}
+
+    def split_auto(self, item):
+        """'Backend decides' plans ONE item per video. Work out the number of reels and add the others on the following days."""
+        v, reel = item["video"], item["reel"]
+        src = self.source(v)
+        dur = M.probe(src)["dur"]
+        total = len(self.smart_plan(v, reel, dur, self.cues_for(v, src), M.cut_candidates(M.silences(src), dur)))
+        self.save_index()
+
+        def numbered(n):
+            it = json.loads(json.dumps(item))
+            for k in ("title", "caption", "description"):
+                if it.get(k):
+                    it[k] = it[k].replace("{part}", str(n))
+            it["reel"].update(part=n, max=total, split=True)
+            it.update(status="Planned", time="auto", result={"link": "", "at": "", "error": "", "attempts": 0})
+            return it
+        chan = lambda i: (i.get("channel") or {}).get("id") or f"legacy-{i.get('platform')}"   # noqa: E731
+        per, day, extra = max(1, int(reel.get("per_day") or 1)), self.today, []
+        have = {i.get("id") for d in self.days.values() for i in d["data"].get("items", [])}
+        load = {d: sum(chan(i) == chan(item) and i.get("status") not in ("Failed", "Skipped") for i in x["data"].get("items", []))
+                for d, x in self.days.items()}
+        for n in range(2, total + 1):
+            if f"{item['id']}-{n}" in have:
+                continue
+            while load.get(day, 0) >= per:
+                day = (datetime.fromisoformat(day) + timedelta(days=1)).strftime("%Y-%m-%d")
+            load[day] = load.get(day, 0) + 1
+            extra.append((day, dict(numbered(n), id=f"{item['id']}-{n}")))
+        for date in sorted({d for d, _ in extra}):
+            fid, data = self.drive.read_json(self.days_dir, f"{date}.json")
+            data = data if data and isinstance(data.get("items"), list) else {"version": 1, "date": date, "items": []}
+            for d, it in extra:
+                if d == date:
+                    it["order"] = max([i.get("order") or 0 for i in data["items"]], default=0) + 1
+                    data["items"].append(it)
+            fid = self.drive.write_json(self.days_dir, f"{date}.json", data, fid)
+            self.days[date] = {"file": fid, "data": data}
+        first = numbered(1)
+        self.edit_item(self.today, item["id"], lambda x: x.update(reel=first["reel"], title=first.get("title", ""),
+                       caption=first.get("caption", ""), description=first.get("description", "")))
+        log.info("▶ %s: %d reels decided for %s", v.get("title"), total, item["platform"])
+
+    def channel_of(self, item):
+        """The channel record the app planned this post for (social_config.json -> channels), or None for old plans."""
+        ref = (item.get("channel") or {}).get("id") or (item.get("publish") or {}).get("channel_ref") or ""
+        rec = next((c for c in self.cfg.get("channels") or [] if c.get("id") == ref), None)
+        if ref.startswith("ch_") and not rec:
+            raise NeedsUser("channel-missing", item["platform"], "A planned upload points to a channel that was removed. Plan it again.")
+        return rec
 
     # ------------------------------------------------------------------ metadata (frontend text first, Gemini fills the gaps)
     def metadata(self, v, item, text_range=None):
@@ -536,53 +564,58 @@ class Runner:
         name = str(v.get("project") or "").strip()
         return name or self.project_name(v)
 
-    def youtube_playlist(self, yt, ch, item, video_id, privacy, language):
+    def youtube_playlist(self, item, video_id, privacy, language):
         """Put the uploaded video into its playlist (created on the channel when missing). Never raises: the video is already
         up, a failure here must not make the runner upload it again. Returns (units, playlist name or None)."""
         name = self.playlist_name(item)
         if not name or (item["kind"] == "reel" and not self.cfg["limits"].get("playlist_for_reels", False)):
             return 0, None
         units, cache = 0, self.index.setdefault("playlists", {})
-        ck = name.lower() if ch["id"] == legacy_id("youtube") else f"{ch['id']}|{name.lower()}"   # a playlist id belongs to ONE channel
+        ref = (item.get("channel") or {}).get("id") or ""
+        key = f"{ref}|{name.lower()}" if ref.startswith("ch_") else name.lower()
         try:
             for attempt in (1, 2):
-                pid = cache.get(ck)
+                pid = cache.get(key)
                 if not pid:
-                    pid = yt.find_playlist(name)
+                    pid = self.yt.find_playlist(name)
                     units += YT_COST["playlist_find"]
                     if not pid:
-                        pid = yt.create_playlist(name, "", privacy, language)
+                        pid = self.yt.create_playlist(name, "", privacy, language)
                         units += YT_COST["playlist_create"]
-                        log.info("   created YouTube playlist '%s' on %s", name, ch.get("label"))
-                    cache[ck] = pid
-                ok = yt.add_to_playlist(pid, video_id)
+                        log.info("   created YouTube playlist '%s'", name)
+                    cache[key] = pid
+                ok = self.yt.add_to_playlist(pid, video_id)
                 units += YT_COST["playlist_item"]
                 if ok is True:
                     log.info("   added to YouTube playlist '%s'", name)
-                    self.needs_clear.update({f"yt-playlist:{ch['id']}", "yt-playlist"})
+                    self.needs_clear.add("yt-playlist")
                     return units, name
-                cache.pop(ck, None)      # playlist was deleted on YouTube -> look it up / create it again once
+                cache.pop(key, None)      # playlist was deleted on YouTube -> look it up / create it again once
             return units, None
         except NeedsUser:
             raise
         except Exception as e:  # noqa: BLE001
             low = str(e).lower()
             if "insufficient" in low or "scope" in low:
-                self.needs_add[f"yt-playlist:{ch['id']}"] = ("youtube", f"{ch.get('label')}: YouTube playlists could not be created. Connect this channel again once so it can manage playlists.")
+                self.needs_add["yt-playlist"] = ("youtube", "YouTube playlists could not be created. Connect YouTube again once so it can manage playlists.")
             log.warning("playlist '%s' not set for video %s: %s", name, video_id, str(e)[:200])
             return units, None
 
-    def buffer_target(self, item):
-        """(channel record that holds the Buffer api_key, Buffer channel id) of an item. Every channel carries its OWN key,
-        so channels of different Buffer accounts work side by side. Missing parts come back as None / ""."""
-        ch = self.chan(item) or {}
-        return (ch if ch.get("api_key") else None), (ch.get("channel_id") or (item.get("publish") or {}).get("channel_id") or "")
+    def buffer_target(self, pf, item):
+        """(account dict with api_key, channel id) for a Buffer platform. Each platform can have its own Buffer account/API key
+        (accounts.buffer.<platform>.api_key) or share accounts.buffer.api_key; (None, None) if not configured."""
+        rec = self.channel_of(item) if item else None
+        acct = self.cfg["accounts"]["buffer"]
+        acct = acct.get(pf) if (acct.get(pf) or {}).get("api_key") else acct
+        acct = rec if rec and rec.get("api_key") else acct
+        channel = (item.get("publish") or {}).get("channel_id") or (rec or {}).get("channel_id") or (self.cfg["platforms"].get(pf) or {}).get("channel_id")
+        return (acct if (acct or {}).get("api_key") else None), channel
 
     def buffer_full(self, item):
         """True when this channel already holds as many scheduled-but-not-yet-published posts as Buffer allows (free plan: 10 per
         channel, counted per channel - other channels / other Buffer accounts have their own room). limits.buffer_max_scheduled, 0 = no cap."""
         cap = int(self.cfg["limits"].get("buffer_max_scheduled", 10))
-        acct, channel = self.buffer_target(item)
+        acct, channel = self.buffer_target(item["platform"], item)
         if cap <= 0 or not acct or not channel:
             return False
         now, n = time.time(), 0
@@ -591,36 +624,20 @@ class Runner:
                 sf = (i.get("result") or {}).get("scheduled_for")
                 if i["platform"] == "youtube" or i.get("status") != "Uploaded" or not sf:
                     continue
-                a2, c2 = self.buffer_target(i)
+                a2, c2 = self.buffer_target(i["platform"], i)
                 if a2 and c2 == channel and a2["api_key"] == acct["api_key"] and \
                         datetime.strptime(sf, "%Y-%m-%dT%H:%M:%S.000Z").replace(tzinfo=timezone.utc).timestamp() > now:
                     n += 1
         return n >= cap
 
-    @staticmethod
-    def key_id(acct):
-        return "key:" + hashlib.md5(acct["api_key"].encode()).hexdigest()[:10]
-
-    def block_for(self, item, e):
-        """Who a quota stops for the rest of this run:
-          YouTube, scope 'key'     -> the Google project: EVERY YouTube channel
-          YouTube, scope 'channel' -> only that channel (its own daily upload limit)
-          Buffer,  scope 'key'     -> every channel that uses that Buffer API key
-          Buffer,  scope 'channel' -> only that channel"""
-        scope = getattr(e, "scope", "channel")
-        if item["platform"] == "youtube":
-            self.blocked.add("youtube" if scope == "key" else f"ch:{self.ckey(item)}")
-            return
-        acct, _ = self.buffer_target(item)
-        self.blocked.add(self.key_id(acct) if scope == "key" and acct else f"ch:{self.ckey(item)}")
-
-    def is_blocked(self, item):
-        if f"ch:{self.ckey(item)}" in self.blocked:
-            return True
-        if item["platform"] == "youtube":
-            return "youtube" in self.blocked
-        acct, _ = self.buffer_target(item)
-        return bool(acct and self.key_id(acct) in self.blocked)
+    def block_for(self, pf, e):
+        """Quota: scope 'key' (Buffer rate limit) blocks every platform sharing that API key; otherwise just this platform."""
+        if getattr(e, "scope", "channel") == "key" and pf != "youtube":
+            acct, _ = self.buffer_target(pf, {})
+            same = {p for p in ("facebook", "instagram", "tiktok") if (self.buffer_target(p, {})[0] or {}).get("api_key") == (acct or {}).get("api_key")}
+            self.blocked.update(same | {pf})
+        else:
+            self.blocked.add(pf)
 
     def buffer_slot(self, date, item):
         """(epoch, UTC iso string) of the item's slot if it is still in the future (Buffer schedule mode), else (None, None)."""
@@ -640,10 +657,6 @@ class Runner:
             raise Fail("The video has no output file in Drive.")
         ai = self.cfg["ai"]
         thumb_path, units, link, extra = None, 0, "", {}
-        ch = self.chan(item)
-        if ch is None:
-            raise Fail("This channel was removed in Social > Setup.")
-        extra["channel"] = ch.get("label") or ch["id"]
         if kind == "video":
             path, pub_id, offset = self.full_video(v)
             meta_range, info = None, {}
@@ -655,7 +668,10 @@ class Runner:
         hook = meta.get("hook") if ai.get("hook") and kind == "reel" else ""
 
         if pf == "youtube":
-            yt = self.yt_for(ch)
+            rec = self.channel_of(item)
+            self.yt = YouTube(self.drive.cid, self.drive.secret, rec["refresh_token"]) if rec and rec.get("refresh_token") else self.default_yt
+            if not self.yt:
+                raise NeedsUser("yt-token", "youtube", "YouTube is not connected. Connect it in Social > Accounts.")
             if self.yt_units_today() + YT_COST["upload"] > self.cfg["limits"]["youtube_units"]:
                 raise Quota("YouTube daily quota is used up for today.")
             pub = item.get("publish") or {}
@@ -666,7 +682,7 @@ class Runner:
                 desc = f"{desc}\n\n{' '.join(meta['hashtags'][:5])}".strip()
             tags = pub.get("tags") or (meta.get("tags") if ai.get("tags") else []) or []
             _, yt_due_at = self.buffer_slot(date, item)      # future slot -> upload now as private, YouTube publishes at the slot
-            vid, link = yt.upload_video(path, item.get("title") or v.get("title"), desc, tags, pub.get("category"),
+            vid, link = self.yt.upload_video(path, item.get("title") or v.get("title"), desc, tags, pub.get("category"),
                                              pub.get("privacy"), pub.get("made_for_kids"), lang_code(v.get("language")),
                                              is_short=(kind == "reel"), publish_at=yt_due_at)
             if yt_due_at:
@@ -674,44 +690,42 @@ class Runner:
                 log.info("   scheduled on YouTube for %s (%s)", item.get("time"), yt_due_at)
             units = YT_COST["upload"]
             extra["video_id"] = vid
-            self.needs_clear.update({f"yt-token:{ch['id']}", "yt-token"})
-            pl_units, pl_name = self.youtube_playlist(yt, ch, item, vid, pub.get("privacy"), lang_code(v.get("language")))
+            self.needs_clear.add("yt-token")
+            pl_units, pl_name = self.youtube_playlist(item, vid, pub.get("privacy"), lang_code(v.get("language")))
             units += pl_units
             if pl_name:
                 extra["playlist"] = pl_name
             if kind == "video":
-                thumb_path = self.thumb(item)
-                if thumb_path and yt.set_thumbnail(vid, thumb_path):
+                thumb_path = build_thumbnail(item.get("thumbnail"), self.drive, self.work / "thumb", self.brand.get("identity", {}).get("primary", "#4560e6"))
+                if thumb_path and self.yt.set_thumbnail(vid, thumb_path):
                     units += YT_COST["thumb"]
                 srt = self.srt_for(v)
                 if srt:
                     shifted = [(s + offset, e + offset, t) for s, e, t in srt]
-                    ok = yt.add_captions(vid, M.write_srt(shifted), lang_code(v.get("language")),
+                    ok = self.yt.add_captions(vid, M.write_srt(shifted), lang_code(v.get("language")),
                                               AI._lang_name(lang_code(v.get("language"))))
                     units += YT_COST["caption"]
                     extra["captions"] = bool(ok)
                     if not ok:
-                        self.needs_add[f"yt-captions:{ch['id']}"] = ("youtube", f"{ch.get('label')}: subtitles could not be added. Connect this channel again once so it can add subtitles.")
+                        self.needs_add["yt-captions"] = ("youtube", "Subtitles could not be added to YouTube. Connect YouTube again once so it can add subtitles.")
         else:
-            acct, channel = self.buffer_target(item)
-            lab = f"{ch.get('label') or pf} ({pf})"
+            acct, channel = self.buffer_target(pf, item)
             if not acct:
-                raise NeedsUser(f"buffer-{pf}-key:{ch['id']}", pf, f"No Buffer API key for {lab}. Add the channel again in Social > Setup.")
+                raise NeedsUser(f"buffer-{pf}-key", pf, f"No Buffer API key for {pf}. Add it in Social > Accounts.")
             if not channel:
-                raise NeedsUser(f"buffer-{pf}-channel:{ch['id']}", pf, f"No Buffer channel id for {lab}. Add it in Social > Setup.")
+                raise NeedsUser(f"buffer-{pf}-channel", pf, f"No Buffer channel chosen for {pf}. Pick it in Social > Accounts.")
             text = item.get("caption") or v.get("title", "")
             if hook:
                 text = f"{hook}\n\n{text}"
             if ai.get("hashtags") and hashtags and "#" not in text:
                 text = f"{text}\n\n{' '.join(meta['hashtags'][:5 if pf == 'tiktok' else 8])}"
             slot_ts, due_at = self.buffer_slot(date, item)
-            post_id = buffer_post(acct["api_key"], channel, pf, kind, text, self.public_url(pub_id, slot_ts), due_at=due_at,
-                                  ref=ch["id"], label=ch.get("label") or "")
+            post_id = buffer_post(acct["api_key"], channel, pf, kind, text, self.public_url(pub_id, slot_ts), due_at=due_at)
             extra["buffer_id"] = post_id
             if due_at:
                 extra["scheduled_for"] = due_at
                 log.info("   scheduled on Buffer for %s (%s)", item.get("time"), due_at)
-            self.needs_clear.update({f"buffer-{pf}-key:{ch['id']}", f"buffer-{pf}-channel:{ch['id']}", f"buffer-{pf}-key", f"buffer-{pf}-channel"})
+            self.needs_clear.update({f"buffer-{pf}-key", f"buffer-{pf}-channel"})
         return link, units, extra
 
     def yt_units_today(self):
@@ -804,18 +818,38 @@ class Runner:
                 started = (it.get("result") or {}).get("started", 0)
                 if time.time() - float(started or 0) > 2 * 3600 and not self.args.dry_run:
                     self.edit_item(self.today, it["id"], lambda x: x.update(status="Planned"))
+        if not self.args.dry_run:
+            for it in list(self.days[self.today]["data"]["items"]):
+                r = it.get("reel") or {}
+                if it.get("status") == "Planned" and r.get("flex") == "auto" and not r.get("split") and r.get("cut") != "manual":
+                    try:
+                        self.split_auto(it)
+                    except Fail as e:
+                        msg = str(e)[:300]
+                        self.edit_item(self.today, it["id"], lambda x: (x.update(status="Failed"), x["result"].update(error=msg)))
+                        log.error("❌ %s: %s", it["video"].get("title"), msg)
+                    except Exception:  # noqa: BLE001 - the item stays Planned and is tried again next run
+                        log.exception("❌ could not plan the reels of %s", it["video"].get("title"))
         self.assign_times(self.today)
         hhmm = self.now().strftime("%H:%M")
+        if RUN_LOG and not self.args.dry_run and any(i.get("status") == "Planned" for i in self.days[self.today]["data"]["items"]):
+            try:
+                log_drive = Drive()
+                RUN_LOG.start(log_drive, log_drive.ensure_folder("Logs", self.root))
+            except Exception as e:  # noqa: BLE001 - no log file is better than no upload
+                log.warning("run log is off: %s", str(e)[:150])
         sched = self.cfg["limits"].get("buffer_mode", "schedule") == "schedule"   # Buffer posts are handed over now, Buffer publishes at the slot
         due = [i for i in self.days[self.today]["data"]["items"] if i.get("status") == "Planned"
                and (self.args.ignore_time or (i.get("time") in (None, "", "auto") or i["time"] <= hhmm)
                     or sched)]
+        due = [i for i in due if self.args.dry_run or not ((i.get("reel") or {}).get("flex") == "auto" and not i["reel"].get("split")
+               and i["reel"].get("cut") != "manual")]
         due.sort(key=lambda i: (i.get("time") or "", i.get("order", 0)))
         log.info("%s %s: %d due now (%d planned today)", self.today, hhmm, len(due),
                  sum(1 for i in self.days[self.today]["data"]["items"] if i.get("status") == "Planned"))
         if self.args.dry_run:
             for i in due:
-                print(f"DUE  {i.get('time')}  {i['platform']:9} {self.clabel(i)[:22]:22} {i['kind']:5} {('part %s/%s' % (i['reel']['part'], i['reel']['of'] or 'auto')) if i.get('reel') else '':10} {i['video']['title']}")
+                print(f"DUE  {i.get('time')}  {i['platform']:9} {i['kind']:5} {('part %s/%s' % (i['reel']['part'], i['reel']['of'])) if i.get('reel') else '':10} {i['video']['title']}")
             return
         budget, cap = float(os.environ.get("TIME_BUDGET_MIN", 150)) * 60, int(os.environ.get("MAX_ITEMS", 10))
         for item in due[:]:
@@ -823,59 +857,75 @@ class Runner:
                 log.info("run limit reached, the rest waits for the next run")
                 break
             pf = item["platform"]
-            if self.chan(item) is None:      # the channel was removed in Setup: the upload waits (no retry storm: the note is written once)
-                msg = "This channel was removed in Social > Setup. Add it again, or use 'Also post to' on another channel."
-                if (item.get("result") or {}).get("error") != msg:
-                    self.edit_item(self.today, item["id"], lambda x: x["result"].update(error=msg))
-                log.warning("%s: channel '%s' no longer exists, skipped", item["video"]["title"], self.chan_id(item))
-                continue
-            if self.is_blocked(item):
+            if pf in self.blocked:
                 continue
             if pf == "youtube" and not self.yt_room(item):
-                self.blocked.add("youtube")       # one Google project: all YouTube channels share the quota
+                self.blocked.add("youtube")
                 used = self.yt_units_today()
                 log.info("YouTube quota used %d / %s units: no more YouTube uploads in this run (waits for the quota reset)",
                          used, self.cfg["limits"]["youtube_units"])
                 self.edit_item(self.today, item["id"], lambda x: x["result"].update(error="Waiting: YouTube quota is used up, uploads again after the reset."))
                 continue
             if pf != "youtube" and self.buffer_slot(self.today, item)[0] and self.buffer_full(item):
-                log.info("%s is full on Buffer (scheduled-post cap), %s waits for a later run", self.clabel(item), item["video"]["title"])
+                log.info("%s channel is full on Buffer (scheduled-post cap), %s waits for a later run", pf, item["video"]["title"])
                 continue
             n = int((item.get("result") or {}).get("attempts") or 0)
+            key = multiuser.key_of("publish", item["id"])
+            allowed, why = multiuser.claim(key)
+            if not allowed:
+                log.warning("⚠ Not uploaded: %s. %s", item["video"]["title"], why)
+                self.edit_item(self.today, item["id"], lambda x: x["result"].update(error=why))
+                break
             self.edit_item(self.today, item["id"], lambda x: (x.update(status="Uploading"), x["result"].update(started=time.time())))
             stamp = lambda: self.now().strftime("%Y-%m-%d %H:%M:%S")   # noqa: E731
             try:
-                log.info(">> %s [%s] %s %s", pf, self.clabel(item), item["kind"], item["video"]["title"])
+                log.info("▶ Uploading to %s: %s (%s)", pf, item["video"]["title"], item["kind"])
                 link, units, extra = self.process(self.today, item)
                 self.edit_item(self.today, item["id"], lambda x: (x.update(status="Uploaded"), x["result"].update(
                     link=link, at=stamp(), error="", attempts=n + 1, units=units, **extra), x["result"].pop("started", None)))
                 self.done.append(item)
+                multiuser.report("done", key)
+                log.info("✅ Sent to %s: %s", pf, item["video"]["title"])
                 self.touched.add(item["video"].get("file_id"))
-                self.save_index()
+                try:   # the post is already out: a cache problem must not put it back to Planned (it would be posted twice)
+                    self.save_index()
+                except Exception as e:  # noqa: BLE001
+                    log.warning("media index not saved: %s", str(e)[:150])
+            except Skip as e:
+                msg = str(e)
+                multiuser.report("release", key)
+                self.edit_item(self.today, item["id"], lambda x: (x.update(status="Skipped"), x["result"].update(error=msg)))
+                log.info("⚠ Skipped: %s. %s", item["video"]["title"], msg)
             except Quota as e:
+                multiuser.report("release", key)
                 msg = f"Waiting: {e}"
-                self.block_for(item, e)
+                self.block_for(pf, e)
                 self.edit_item(self.today, item["id"], lambda x: (x.update(status="Planned"), x["result"].update(error=msg)))
-                log.warning("%s blocked for this run: %s", self.clabel(item), e)
+                log.warning("⚠ %s is waiting: %s", pf, e)
             except NeedsUser as e:
-                self.blocked.add(f"ch:{self.ckey(item)}")      # only THIS channel waits for the user; the others carry on
+                multiuser.report("release", key)
+                self.blocked.add(pf)
                 msg = str(e)
                 self.needs_add[e.need_id] = (e.platform, msg)
                 self.edit_item(self.today, item["id"], lambda x: (x.update(status="Planned"), x["result"].update(error=msg)))
-                log.error("%s needs the user: %s", self.clabel(item), e)
+                log.error("❌ %s needs your action: %s", pf, e)
             except Fail as e:
+                multiuser.report("release", key)
                 msg = str(e)[:300]
                 self.edit_item(self.today, item["id"], lambda x: (x.update(status="Failed"), x["result"].update(error=msg, attempts=n + 1)))
-                log.error("FAILED %s: %s", item["video"]["title"], e)
+                log.error("❌ Upload failed: %s. %s", item["video"]["title"], e)
             except TokenRejected as e:
-                self.blocked.update({"youtube", f"ch:{self.ckey(item)}"})
+                multiuser.report("release", key)
+                self.blocked.update({"youtube", pf})
+                log.error("❌ Google refused the login: %s. Sign in to the app again.", e)
                 self.needs_add["google-login"] = ("youtube", f"Google refused the backend login: {e}")
                 self.edit_item(self.today, item["id"], lambda x: x.update(status="Planned"))
             except Exception as e:  # noqa: BLE001
+                multiuser.report("release", key)
                 bad, msg = n + 1 >= attempts_max, str(e)[:300]
                 self.edit_item(self.today, item["id"], lambda x: (x.update(status="Failed" if bad else "Planned"),
                                                                   x["result"].update(error=msg, attempts=n + 1)))
-                log.exception("error on %s", item["video"]["title"])
+                log.exception("❌ Upload to %s failed: %s", pf, item["video"]["title"])
         # playlist row -> Uploaded when every planned item of the video is out
         for fid in self.touched:
             allitems = [i for d in self.days.values() for i in d["data"].get("items", []) if (i.get("video") or {}).get("file_id") == fid]
@@ -887,7 +937,7 @@ class Runner:
 
     def summary(self):
         lines = [f"Social run {self.today}: {len(self.done)} uploaded"] + [
-            f"- {i['platform']} / {self.clabel(i)} {i['kind']}{(' part ' + str(i['reel']['part'])) if i.get('reel') else ''}: {i['video']['title']}" for i in self.done]
+            f"- {i['platform']} {i['kind']}{(' part ' + str(i['reel']['part'])) if i.get('reel') else ''}: {i['video']['title']}" for i in self.done]
         txt = "\n".join(lines)
         log.info("\n%s", txt)
         if os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -901,10 +951,21 @@ def main():
     ap.add_argument("--date")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    if multiuser.run_for_all_users():
+        return
+    global RUN_LOG
+    RUN_LOG = RunLog()
+    logging.getLogger().addHandler(RUN_LOG)
     try:
         Runner(args).run()
     except TokenRejected as e:
+        log.error("❌ Google refused the login: %s", e)
+        RUN_LOG.finish("FAILED")
         sys.exit(f"Google refused GOOGLE_REFRESH_TOKEN / client secret: {e}")
+    except Exception:
+        log.exception("❌ upload run crashed")
+        RUN_LOG.finish("FAILED")
+        raise
 
 
 if __name__ == "__main__":
